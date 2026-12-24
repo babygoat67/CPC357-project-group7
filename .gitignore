@@ -1,0 +1,13 @@
+secrets.h
+.env
+venv/
+photos/
+__pycache__/
+.pytest_cache/
+.DS_Store
+.venv/
+training/data/
+training/candidates/
+training/model/
+training/runs/
+*.pt
