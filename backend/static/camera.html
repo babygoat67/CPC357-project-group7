@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gutter camera</title>
+<style>
+  :root { color-scheme: light dark; --page:#f9f9f9; --card:#fff; --ink:#191919; --soft:#666; --line:#e7e7e7; --accent:#257de0; }
+  @media (prefers-color-scheme: dark) { :root { --page:#0b0b0b; --card:#191919; --ink:#efefef; --soft:#9c9c9c; --line:#303030; --accent:#1b64be; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px 16px 40px; font:16px/1.45 system-ui, sans-serif; background:var(--page); color:var(--ink); max-width:560px; margin-inline:auto; }
+  h1 { font-size:22px; margin:0 0 16px; }
+  label { display:block; font-size:14px; color:var(--soft); margin-bottom:12px; }
+  input, select { display:block; width:100%; margin-top:4px; padding:11px; font:inherit; font-size:16px; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:8px; }
+  .view { position:relative; background:#000; border-radius:12px; overflow:hidden; min-height:200px; margin:4px 0 14px; }
+  .view video, .view canvas { display:block; width:100%; }
+  .view video:not([hidden]) + canvas { position:absolute; inset:0; height:100%; }
+  button, .button { display:block; width:100%; padding:14px; margin-bottom:10px; font:inherit; font-weight:600; text-align:center; border-radius:10px; border:1px solid var(--accent); background:var(--accent); color:#fff; }
+  button.quiet { background:transparent; color:var(--ink); border-color:var(--line); }
+  button:disabled { opacity:.5; }
+  .check { display:flex; align-items:center; gap:10px; font-size:16px; color:var(--ink); }
+  .check input { width:22px; height:22px; margin:0; accent-color:var(--accent); }
+  #result { font-size:18px; font-weight:600; min-height:28px; margin:4px 0 14px; }
+  p { color:var(--soft); font-size:14px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<h1>Gutter camera</h1>
+<label>Gutter <select id="gutter"></select></label>
+<label>Access key <input id="key" type="password" autocomplete="off"></label>
+
+<div class="view" id="view" hidden><video id="video" playsinline muted hidden></video><canvas id="shot" hidden></canvas></div>
+<div id="result" role="status"></div>
+
+<div id="live" hidden>
+  <p id="state"></p>
+  <label class="check"><input id="auto" type="checkbox" checked> Scan by itself when the gutter is clogged</label>
+  <button id="scan" class="quiet">Start scanning now</button>
+</div>
+<label class="button" id="pick">Take a photo<input id="file" type="file" accept="image/*" capture="environment" hidden></label>
+<p id="hint"></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $("video"), shot = $("shot");
+const SCAN_EVERY = 10000, SHOW_BOXES = 3500, CHECK_EVERY = 2000;
+const OFFLINE_AFTER = 3 * 60000;
+const WAITING = {
+  clear: "The gutter is clear. Scanning starts when it is clogged.",
+  clogged: "The gutter is clogged.",
+  larvae: "Larvae are confirmed. No more scans are needed.",
+  treated: "Larvicide was released. Please still clear the gutter.",
+  offline: "The gutter is not sending readings.",
+};
+let busy = false, timer = null, wakeLock = null;
+let status = null;
+let manual = false;
+let paused = false;
+let wrongKey = false;
+
+$("key").value = localStorage.getItem("key") || "";
+$("key").onchange = () => {
+  localStorage.setItem("key", $("key").value);
+  $("result").textContent = "";
+  wrongKey = false;
+  decide();
+};
+$("auto").checked = localStorage.getItem("auto") !== "off";
+$("auto").onchange = () => {
+  localStorage.setItem("auto", $("auto").checked ? "on" : "off");
+  paused = false;
+  decide();
+};
+
+async function checkGutters() {
+  let gutters;
+  try { gutters = (await (await fetch("/api/gutters")).json()).gutters.filter(g => !g.simulated); }
+  catch { $("state").textContent = "Cannot reach the server."; return; }
+  const chosen = $("gutter").value;
+  if (gutters.map(g => g.id).join() !== [...$("gutter").options].map(o => o.value).join()) {
+    $("gutter").replaceChildren(...gutters.map(g => new Option(g.id, g.id)));
+    if (gutters.some(g => g.id === chosen)) $("gutter").value = chosen;
+  }
+  const gutter = gutters.find(g => g.id === $("gutter").value);
+  const now = !gutter || Date.now() - new Date(gutter.updated) > OFFLINE_AFTER ? "offline" : gutter.status;
+  if (now !== status) {
+    status = now;
+    paused = false;
+    $("hint").textContent = "";
+    if (status === "larvae" || status === "treated") manual = false;
+  }
+  decide();
+}
+
+function decide() {
+  if (!video.srcObject) return;
+  const wanted = manual || ($("auto").checked && status === "clogged" && !paused);
+  const ready = $("key").value && !wrongKey;
+  if (wanted && ready && !timer) startScanning();
+  if (!(wanted && ready) && timer) stopScanning();
+  $("state").textContent = !$("key").value ? "Type the access key first." : WAITING[status] || "";
+}
+
+async function startCamera() {
+  if (!window.isSecureContext || !navigator.mediaDevices) {
+    $("hint").textContent = "Live video needs the https address of this page. Here you can only take single photos.";
+    return;
+  }
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1920 } } });
+    await video.play();
+    $("view").hidden = $("live").hidden = video.hidden = false;
+    $("pick").hidden = true;
+  } catch { $("hint").textContent = "Camera permission was refused. Reload the page to be asked again, or take a photo."; }
+}
+
+function draw(source, width, height) {
+  const scale = Math.min(1, 1280 / Math.max(width, height));
+  shot.width = Math.round(width * scale);
+  shot.height = Math.round(height * scale);
+  shot.getContext("2d").drawImage(source, 0, 0, shot.width, shot.height);
+}
+
+async function send() {
+  if (!$("gutter").value) { $("result").textContent = "No gutter is sending readings yet. Switch on the board."; return; }
+  busy = true;
+  if (!timer) $("result").textContent = "Looking for larvae…";
+  try {
+    const blob = await new Promise(done => shot.toBlob(done, "image/jpeg", 0.88));
+    const form = new FormData();
+    form.append("photo", blob, "photo.jpg");
+    const reply = await fetch(`/api/gutters/${encodeURIComponent($("gutter").value)}/photo`,
+      { method: "POST", body: form, headers: { "X-App-Key": encodeURIComponent($("key").value) } });
+    const data = await reply.json();
+    if (reply.status === 401) { wrongKey = true; manual = false; }
+    if (!reply.ok) throw new Error(data.detail);
+    const pen = shot.getContext("2d");
+    pen.strokeStyle = "#dc3c3d"; pen.lineWidth = Math.max(3, shot.width / 250);
+    for (const { box: [x1, y1, x2, y2] } of data.larvae)
+      pen.strokeRect(x1 * shot.width, y1 * shot.height, (x2 - x1) * shot.width, (y2 - y1) * shot.height);
+    $("view").hidden = shot.hidden = false;
+    const found = data.count ? `${data.count} larvae found` : "No larvae found";
+    $("result").textContent = `${found} at ${new Date().toLocaleTimeString()}`;
+    $("hint").textContent = !data.count ? "" : data.confirmed ? "Larvae confirmed. The resident gets a reminder."
+      : "One scan is not enough. Larvae count once two scans in a row show them in standing water.";
+    if (video.srcObject) setTimeout(() => { shot.hidden = true; }, SHOW_BOXES);
+  } catch (error) {
+    $("result").textContent = error.message || "Upload failed.";
+  } finally { busy = false; }
+  checkGutters();
+}
+
+function scan() {
+  if (busy || document.hidden || !video.videoWidth) return;
+  draw(video, video.videoWidth, video.videoHeight);
+  send();
+}
+
+async function stayAwake() {
+  if (!video.srcObject || (wakeLock && !wakeLock.released)) return;
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch { }
+}
+
+function startScanning() {
+  timer = setInterval(scan, SCAN_EVERY);
+  $("scan").textContent = "Stop scanning";
+  $("result").textContent = "Scanning every 10 seconds…";
+  scan();
+}
+
+function stopScanning() {
+  clearInterval(timer);
+  timer = null;
+  $("scan").textContent = "Start scanning now";
+}
+
+$("scan").onclick = () => {
+  manual = !timer;
+  paused = !manual;
+  if (manual) wrongKey = false;
+  decide();
+};
+$("gutter").onchange = () => { manual = false; status = null; checkGutters(); };
+document.addEventListener("click", stayAwake);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !video.srcObject) return;
+  video.play();
+  stayAwake();
+  checkGutters();
+});
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  if (!file) return;
+  const image = new Image();
+  image.src = URL.createObjectURL(file);
+  try { await image.decode(); draw(image, image.naturalWidth, image.naturalHeight); send(); }
+  catch { $("result").textContent = "This photo could not be opened."; }
+  URL.revokeObjectURL(image.src);
+  $("file").value = "";
+};
+
+startCamera().then(() => {
+  stayAwake();
+  checkGutters();
+  setInterval(() => { if (!document.hidden) checkGutters(); }, CHECK_EVERY);
+});
+</script>
+</body>
+</html>
