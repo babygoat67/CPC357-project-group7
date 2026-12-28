@@ -1,0 +1,14 @@
+[Unit]
+Description=Aedes gutter monitor backend
+After=network-online.target mongod.service mosquitto.service
+
+[Service]
+User=YOUR_LINUX_USER
+WorkingDirectory=/home/YOUR_LINUX_USER/CPC357_aedes-gutter-monitor/backend
+EnvironmentFile=/home/YOUR_LINUX_USER/CPC357_aedes-gutter-monitor/backend/.env
+ExecStart=/home/YOUR_LINUX_USER/CPC357_aedes-gutter-monitor/backend/venv/bin/python app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
